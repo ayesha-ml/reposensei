@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.agents import (  # noqa: E402
+from src.agents import (  
     chat_teacher_mode,
     classify_viva_turn,
     explain_code_target,
@@ -20,7 +20,7 @@ from src.agents import (  # noqa: E402
     grade_answer,
     guide_viva_question,
 )
-from src.db import (  # noqa: E402
+from src.db import (  
     get_claims,
     get_recent_attempts,
     get_topic_summary,
@@ -30,7 +30,7 @@ from src.db import (  # noqa: E402
     replace_claims,
     upsert_project,
 )
-from src.parser import load_github_repo, load_local_repo  # noqa: E402
+from src.parser import load_github_repo, load_local_repo  
 
 load_dotenv(override=True)
 init_db()
@@ -347,14 +347,16 @@ with st.sidebar:
                         repo_url = (gh_url or "").strip() or None
 
                     if _is_stale(run_id):
-                        return
+                        st.session_state.busy = False
+                        st.stop()
                     if not files:
                         _finish_run(run_id)
                         st.warning("No readable text files were found after filtering.")
                     else:
                         report = extract_claims(repo_name, files)
                         if _is_stale(run_id):
-                            return
+                            st.session_state.busy = False
+                            st.stop()
                         project_id = upsert_project(repo_name, repo_url)
                         db_claims = [
                             {
@@ -571,7 +573,8 @@ if mode == "Viva Mode":
                             recent_viva_history=st.session_state.viva_messages,
                         )
                     if _is_stale(run_id):
-                        return
+                        st.session_state.busy = False
+                        st.stop()
                     if intent_obj.intent == "clarify":
                         with st.spinner("Clarifying question..."):
                             _run_guide_question(run_id, "clarify", user_prompt)
