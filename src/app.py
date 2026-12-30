@@ -215,6 +215,8 @@ def _apply_debrief(debrief: Any) -> None:
         f"**How to answer next time:** {debrief.how_to_answer_next_time}"
     )
     st.session_state.viva_messages.append({"role": "assistant", "content": content, "kind": "debrief"})
+    st.session_state.pending_question = None
+    st.session_state.guidance_turns = 0
     st.session_state.last_missed = None
     st.session_state.show_post_grade_actions = True
     st.session_state.last_failed_action = None
@@ -503,12 +505,6 @@ def _retry_failed_action(failed: dict[str, Any]) -> None:
         _queue_explain_target(payload["target"])
 
 
-if not st.session_state.get("_mode_synced_from_query"):
-    query_mode = st.query_params.get("mode", "")
-    if query_mode in ("Viva Mode", "Teacher Mode"):
-        st.session_state.mode = query_mode
-    st.session_state["_mode_synced_from_query"] = True
-
 active_job_for_header: _JobSlot | None = st.session_state.get("active_job")
 mascot_cls = "sensei-mascot is-busy" if st.session_state.busy else "sensei-mascot"
 status_line = (
@@ -516,66 +512,37 @@ status_line = (
     if st.session_state.busy and active_job_for_header is not None
     else "Practice defending your work in Viva Mode, or understand any file in Teacher Mode."
 )
-viva_active = "is-active" if st.session_state.mode == "Viva Mode" else ""
-teacher_active = "is-active" if st.session_state.mode == "Teacher Mode" else ""
-disabled_cls = "is-disabled" if st.session_state.busy else ""
+viva_is_active = st.session_state.mode == "Viva Mode"
+teacher_is_active = st.session_state.mode == "Teacher Mode"
 
 st.markdown(
-    f"""
+    """
     <style>
-    [data-testid="stHeader"] {{
+    [data-testid="stHeader"] {
         background: #0e1117;
         z-index: 1000;
-    }}
-    [data-testid="stMainBlockContainer"] {{
-        padding-top: 11.4rem;
-    }}
-    .sensei-top-cover {{
-        position: fixed;
-        top: 0;
-        left: 0;
-        right: 0;
-        height: 3.1rem;
-        background: #0e1117;
-        z-index: 998;
-        pointer-events: none;
-    }}
-    .sensei-pinned-header {{
-        position: fixed;
-        top: 3.05rem;
-        left: 21rem;
-        right: 1.5rem;
-        min-height: 132px;
+    }
+    [data-testid="stMainBlockContainer"] {
+        padding-top: 1.2rem;
+    }
+    .st-key-sensei_header_bar {
+        position: sticky;
+        top: 2.85rem;
         z-index: 999;
         background: #121620;
         border: 1px solid rgba(255, 255, 255, 0.16);
         border-radius: 16px;
         padding: 14px 20px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 20px;
+        margin-bottom: 14px;
         box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
-    }}
-    @media (max-width: 768px) {{
-        .sensei-pinned-header {{
-            left: 0.75rem;
-            right: 0.75rem;
-            min-height: 124px;
-            flex-direction: column;
-            align-items: flex-start;
-        }}
-        [data-testid="stMainBlockContainer"] {{
-            padding-top: 13.6rem;
-        }}
-    }}
-    .sensei-brand {{
+    }
+    .sensei-brand {
         display: flex;
         align-items: center;
         gap: 18px;
         min-width: 0;
-    }}
-    .sensei-mascot {{
+    }
+    .sensei-mascot {
         width: 104px;
         height: 104px;
         border-radius: 16px;
@@ -587,100 +554,108 @@ st.markdown(
         border: 1px solid rgba(255, 255, 255, 0.14);
         flex-shrink: 0;
         line-height: 1;
-    }}
-    .sensei-mascot.is-busy {{
+    }
+    .sensei-mascot.is-busy {
         animation: senseiFloat 1.4s ease-in-out infinite;
         border-color: rgba(255, 75, 75, 0.65);
-    }}
-    @keyframes senseiFloat {{
-        0%, 100% {{ transform: translateY(0px) rotate(-2deg); }}
-        50% {{ transform: translateY(-7px) rotate(3deg); }}
-    }}
-    .sensei-title {{
+    }
+    @keyframes senseiFloat {
+        0%, 100% { transform: translateY(0px) rotate(-2deg); }
+        50% { transform: translateY(-7px) rotate(3deg); }
+    }
+    .sensei-title {
         font-size: 28px;
         font-weight: 700;
         line-height: 1.15;
         margin: 0;
-    }}
-    .sensei-sub {{
+    }
+    .sensei-sub {
         font-size: 14px;
         opacity: 0.82;
         margin-top: 6px;
-    }}
-    .sensei-mode-group {{
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        padding: 5px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.04);
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        flex-shrink: 0;
-    }}
-    .sensei-mode-btn {{
-        display: inline-flex;
-        align-items: center;
-        padding: 8px 16px;
-        border-radius: 999px;
-        font-size: 14px;
-        font-weight: 600;
-        color: rgba(255, 255, 255, 0.82);
-        background: transparent;
-        border: none;
-        cursor: pointer;
-        transition: background 0.15s ease, color 0.15s ease;
-        user-select: none;
-    }}
-    .sensei-mode-btn:hover {{
-        color: #ffffff;
-        background: rgba(255, 255, 255, 0.08);
-    }}
-    .sensei-mode-btn.is-active {{
-        background: #ff4b4b;
-        color: #ffffff;
-    }}
-    .sensei-mode-btn.is-disabled {{
-        opacity: 0.45;
-        pointer-events: none;
-        cursor: not-allowed;
-    }}
+    }
+    [class*="st-key-hdr_mode_"] button {
+        border-radius: 999px !important;
+        padding: 0.5rem 1.05rem !important;
+        font-weight: 700 !important;
+        border: 1px solid rgba(255, 255, 255, 0.18) !important;
+    }
+    [class*="st-key-inline_explain_"] button {
+        background: #1d4ed8 !important;
+        color: #ffffff !important;
+        border: 1px solid #3b82f6 !important;
+        border-radius: 10px !important;
+        font-weight: 600 !important;
+    }
+    [class*="st-key-inline_answer_"] button,
+    [class*="st-key-inline_debrief_"] button {
+        background: #b45309 !important;
+        color: #ffffff !important;
+        border: 1px solid #f59e0b !important;
+        border-radius: 10px !important;
+        font-weight: 600 !important;
+    }
+    [class*="st-key-inline_skip_"] button {
+        background: #334155 !important;
+        color: #f8fafc !important;
+        border: 1px solid #64748b !important;
+        border-radius: 10px !important;
+        font-weight: 600 !important;
+    }
+    [class*="st-key-inline_ans_next_"] button {
+        background: #0f766e !important;
+        color: #ffffff !important;
+        border: 1px solid #14b8a6 !important;
+        border-radius: 10px !important;
+        font-weight: 600 !important;
+    }
+    [class*="st-key-inline_next_"] button {
+        background: #e11d48 !important;
+        color: #ffffff !important;
+        border: 1px solid #fb7185 !important;
+        border-radius: 10px !important;
+        font-weight: 700 !important;
+    }
     </style>
-    <div class="sensei-top-cover"></div>
-    <div class="sensei-pinned-header">
-        <div class="sensei-brand">
-            <div class="{mascot_cls}">🦊</div>
-            <div>
-                <div class="sensei-title">RepoSensei</div>
-                <div class="sensei-sub">{status_line}</div>
-            </div>
-        </div>
-        <div class="sensei-mode-group" role="tablist" aria-label="Mode">
-            <button type="button" class="sensei-mode-btn {viva_active} {disabled_cls}" data-mode="Viva Mode">Viva Mode</button>
-            <button type="button" class="sensei-mode-btn {teacher_active} {disabled_cls}" data-mode="Teacher Mode">Teacher Mode</button>
-        </div>
-    </div>
-    <script>
-    (function() {{
-        const doc = window.parent.document;
-        const buttons = doc.querySelectorAll('.sensei-mode-btn');
-        buttons.forEach(btn => {{
-            if (btn.dataset.bound === '1') return;
-            btn.dataset.bound = '1';
-            btn.addEventListener('click', function(e) {{
-                e.preventDefault();
-                if (btn.classList.contains('is-disabled')) return;
-                const target = btn.getAttribute('data-mode');
-                const url = new URL(window.parent.location.href);
-                url.searchParams.set('mode', target);
-                window.parent.history.replaceState({{}}, '', url.toString());
-                window.parent.location.search = '?mode=' + encodeURIComponent(target);
-            }});
-        }});
-    }})();
-    </script>
     """,
     unsafe_allow_html=True,
 )
+
+with st.container(key="sensei_header_bar"):
+    hdr_cols = st.columns([6.4, 1.45, 1.55], vertical_alignment="center")
+    with hdr_cols[0]:
+        st.markdown(
+            f"""
+            <div class="sensei-brand">
+                <div class="{mascot_cls}">🦊</div>
+                <div>
+                    <div class="sensei-title">RepoSensei</div>
+                    <div class="sensei-sub">{status_line}</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with hdr_cols[1]:
+        if st.button(
+            "Viva Mode",
+            key="hdr_mode_viva_active" if viva_is_active else "hdr_mode_viva_idle",
+            type="primary" if viva_is_active else "secondary",
+            disabled=st.session_state.busy,
+            use_container_width=True,
+        ):
+            _set_mode("Viva Mode")
+            st.rerun()
+    with hdr_cols[2]:
+        if st.button(
+            "Teacher Mode",
+            key="hdr_mode_teacher_active" if teacher_is_active else "hdr_mode_teacher_idle",
+            type="primary" if teacher_is_active else "secondary",
+            disabled=st.session_state.busy,
+            use_container_width=True,
+        ):
+            _set_mode("Teacher Mode")
+            st.rerun()
 
 with st.sidebar:
     st.header("Repository")
@@ -874,12 +849,24 @@ if mode == "Viva Mode":
             if idx == last_assistant_idx and msg["role"] == "assistant":
                 if st.session_state.pending_question and msg.get("kind") in {"question", "guide"}:
                     pq = st.session_state.pending_question
-                    act_cols = st.columns([1, 1, 1, 2])
+                    act_cols = st.columns([1.2, 1.2, 1.1, 1.3, 1.5])
                     with act_cols[0]:
                         if st.button("Explain question", key=f"inline_explain_{idx}", disabled=st.session_state.busy):
                             _queue_guide("clarify", "Explain this viva question in simpler words.")
                             st.rerun()
                     with act_cols[1]:
+                        if st.button("Get answer", key=f"inline_answer_{idx}", disabled=st.session_state.busy):
+                            _queue_debrief(
+                                {
+                                    "topic": pq["topic"],
+                                    "question": pq["question"],
+                                    "target_claim": pq["target_claim"],
+                                    "user_answer": "(requested grounded answer)",
+                                    "missing_points": ["Full grounded defense"],
+                                }
+                            )
+                            st.rerun()
+                    with act_cols[2]:
                         if st.button("Skip question", key=f"inline_skip_{idx}", disabled=st.session_state.busy):
                             st.session_state.pending_question = None
                             st.session_state.guidance_turns = 0
@@ -889,7 +876,7 @@ if mode == "Viva Mode":
                             )
                             st.rerun()
                     if st.session_state.guidance_turns >= 3:
-                        with act_cols[2]:
+                        with act_cols[3]:
                             if st.button("Show answer & next", key=f"inline_ans_next_{idx}", disabled=st.session_state.busy):
                                 _queue_debrief(
                                     {
@@ -902,7 +889,7 @@ if mode == "Viva Mode":
                                 )
                                 st.rerun()
                 elif not st.session_state.busy and not st.session_state.pending_question:
-                    post_cols = st.columns([1, 1, 2])
+                    post_cols = st.columns([1.3, 1.3, 2.4])
                     c_i = 0
                     if st.session_state.last_missed and msg.get("kind") == "grade":
                         with post_cols[c_i]:
