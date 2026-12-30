@@ -133,3 +133,35 @@ def get_topic_summary(project_id: int, db_path: Path = DEFAULT_DB) -> list[dict[
             (project_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+def get_claims(project_id: int, db_path: Path = DEFAULT_DB) -> list[dict[str, Any]]:
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, project_id, topic, claim_text, evidence_file
+            FROM claims
+            WHERE project_id = ?
+            ORDER BY id ASC
+            """,
+            (project_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_recent_attempts(
+    project_id: int,
+    limit: int = 20,
+    db_path: Path = DEFAULT_DB,
+) -> list[dict[str, Any]]:
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, claim_id, topic, question, user_answer, score, missing_concept, teacher_mode, created_at
+            FROM topic_scores
+            WHERE project_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (project_id, limit),
+        ).fetchall()
+    return [dict(r) for r in reversed(rows)]
