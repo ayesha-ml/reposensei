@@ -59,7 +59,7 @@ class _JobSlot:
 def _init_state() -> None:
     defaults: dict[str, Any] = {
         "project_id": None,
-        "repo_name": None,
+        "repo_name": "",
         "files": [],
         "claims_summary": "",
         "claims": [],
@@ -78,6 +78,7 @@ def _init_state() -> None:
         "active_job_meta": None,
         "last_error": None,
         "last_failed_action": None,
+        "source_mode_ui": "GitHub URL",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -87,12 +88,14 @@ def _init_state() -> None:
 _init_state()
 
 
-def _sync_mode_from_sidebar() -> None:
-    st.session_state.mode = st.session_state.sidebar_mode
-
-
-def _sync_mode_from_header() -> None:
-    st.session_state.mode = st.session_state.header_mode
+def _set_mode(target_mode: str) -> None:
+    if st.session_state.busy:
+        return
+    st.session_state.mode = target_mode
+    try:
+        st.query_params["mode"] = target_mode
+    except Exception:
+        pass
 
 
 def _start_job(
@@ -177,7 +180,8 @@ def _looks_like_clarification(text: str) -> bool:
 
 
 def _apply_next_viva_question(q: Any) -> None:
-    weakest = get_weakest_claims(st.session_state.project_id, limit=10)
+    project_id = st.session_state.get("project_id")
+    weakest = get_weakest_claims(project_id, limit=10) if project_id is not None else []
     matched_id = None
     for w in weakest:
         if w["claim_text"] == q.target_claim or w["topic"] == q.topic:
@@ -196,6 +200,7 @@ def _apply_next_viva_question(q: Any) -> None:
         {
             "role": "assistant",
             "content": f"**[Viva · {q.topic} · {q.difficulty}]**\n\n{q.question}",
+            "kind": "question",
         }
     )
 
@@ -209,8 +214,9 @@ def _apply_debrief(debrief: Any) -> None:
         f"**Evidence files:** {evidence}\n\n"
         f"**How to answer next time:** {debrief.how_to_answer_next_time}"
     )
-    st.session_state.viva_messages.append({"role": "assistant", "content": content})
+    st.session_state.viva_messages.append({"role": "assistant", "content": content, "kind": "debrief"})
     st.session_state.last_missed = None
+    st.session_state.show_post_grade_actions = True
     st.session_state.last_failed_action = None
 
 
@@ -219,22 +225,24 @@ def _apply_guide(guide_mode: str, guidance: str) -> None:
     st.session_state.last_failed_action = None
     label = "Clarification" if guide_mode == "clarify" else "Walkthrough"
     st.session_state.viva_messages.append(
-        {"role": "assistant", "content": f"**[Viva · {label}]**\n\n{guidance}"}
+        {"role": "assistant", "content": f"**[Viva · {label}]**\n\n{guidance}", "kind": "guide"}
     )
 
 
 def _apply_grade(q: dict[str, Any], user_prompt: str, grade: Any) -> None:
+    project_id = st.session_state.get("project_id")
     missing_str = "; ".join(grade.missing_points)
-    log_attempt(
-        project_id=st.session_state.project_id,
-        claim_id=q.get("claim_id"),
-        topic=q["topic"],
-        question=q["question"],
-        user_answer=user_prompt,
-        score=int(round(grade.score)),
-        missing_concept=missing_str,
-        teacher_mode=False,
-    )
+    if project_id is not None:
+        log_attempt(
+            project_id=project_id,
+            claim_id=q.get("claim_id"),
+            topic=q["topic"],
+            question=q["question"],
+            user_answer=user_prompt,
+            score=int(round(grade.score)),
+            missing_concept=missing_str,
+            teacher_mode=False,
+        )
     strengths_md = "\n".join(f"- {s}" for s in grade.strengths)
     missing_md = "\n".join(f"- {m}" for m in grade.missing_points)
     reply = (
@@ -244,7 +252,7 @@ def _apply_grade(q: dict[str, Any], user_prompt: str, grade: Any) -> None:
         + (f"**Missing points:**\n{missing_md}\n\n" if missing_md else "")
         + f"**Follow-up:** {grade.follow_up_question}"
     )
-    st.session_state.viva_messages.append({"role": "assistant", "content": reply})
+    st.session_state.viva_messages.append({"role": "assistant", "content": reply, "kind": "grade"})
     st.session_state.last_missed = {
         "topic": q["topic"],
         "question": q["question"],
@@ -274,9 +282,10 @@ def _apply_explain_target(exp: Any) -> None:
 
 
 def _queue_next_viva_question() -> None:
-    topic_rows = get_topic_summary(st.session_state.project_id)
+    project_id = st.session_state.get("project_id")
+    topic_rows = get_topic_summary(project_id) if project_id is not None else []
     topic_scores = {r["topic"]: float(r["avg_score"]) for r in topic_rows}
-    weakest = get_weakest_claims(st.session_state.project_id, limit=10)
+    weakest = get_weakest_claims(project_id, limit=10) if project_id is not None else []
     claims_payload = (
         [
             {
@@ -288,47 +297,38 @@ def _queue_next_viva_question() -> None:
             for w in weakest
         ]
         if weakest
-        else st.session_state.claims
+        else list(st.session_state.claims)
     )
-    repo_name = st.session_state.repo_name
+    repo_name = str(st.session_state.get("repo_name") or "repository")
     asked = list(st.session_state.asked_questions)
 
     _start_job(
-        "Drafting next viva question...",
-        {
-            "mode": "viva",
-            "kind": "next_question",
-            "payload": {},
-            "apply": _apply_next_viva_question,
-        },
+        "Drafting question...",
+        {"mode": "viva", "kind": "next_question", "payload": {}, "apply": _apply_next_viva_question},
         lambda set_stage: (
-            set_stage("Drafting question", "Selecting weak or untested claim"),
+            set_stage("Drafting question"),
             generate_viva_question(repo_name, claims_payload, topic_scores, asked),
         )[-1],
     )
 
 
 def _queue_debrief(missed: dict[str, Any]) -> None:
-    repo_name = st.session_state.repo_name
+    repo_name = str(st.session_state.get("repo_name") or "repository")
     files = list(st.session_state.files)
+    missed_copy = dict(missed)
 
     _start_job(
-        "Building grounded debrief...",
-        {
-            "mode": "viva",
-            "kind": "debrief",
-            "payload": {"missed": missed},
-            "apply": _apply_debrief,
-        },
+        "Building debrief...",
+        {"mode": "viva", "kind": "debrief", "payload": {"missed": missed_copy}, "apply": _apply_debrief},
         lambda set_stage: (
-            set_stage("Building debrief", "Citing repo evidence"),
+            set_stage("Building debrief"),
             explain_missed_answer(
                 repo_name=repo_name,
-                topic=missed["topic"],
-                question=missed["question"],
-                target_claim=missed["target_claim"],
-                user_answer=missed["user_answer"],
-                missing_points=missed["missing_points"],
+                topic=missed_copy["topic"],
+                question=missed_copy["question"],
+                target_claim=missed_copy["target_claim"],
+                user_answer=missed_copy["user_answer"],
+                missing_points=missed_copy["missing_points"],
                 files=files,
             ),
         )[-1],
@@ -339,11 +339,13 @@ def _queue_guide(guide_mode: str, user_message: str) -> None:
     q = st.session_state.pending_question
     if not q:
         return
-    repo_name = st.session_state.repo_name
+    repo_name = str(st.session_state.get("repo_name") or "repository")
     files = list(st.session_state.files)
+    q_question = q["question"]
+    q_claim = q["target_claim"]
 
     _start_job(
-        "Clarifying question..." if guide_mode == "clarify" else "Walking through the question...",
+        "Clarifying..." if guide_mode == "clarify" else "Walking through...",
         {
             "mode": "viva",
             "kind": "guide",
@@ -351,11 +353,11 @@ def _queue_guide(guide_mode: str, user_message: str) -> None:
             "apply": lambda guidance, gm=guide_mode: _apply_guide(gm, guidance),
         },
         lambda set_stage: (
-            set_stage("Clarifying question" if guide_mode == "clarify" else "Walking through", "Checking repo files"),
+            set_stage("Clarifying" if guide_mode == "clarify" else "Walking through"),
             guide_viva_question(
                 repo_name=repo_name,
-                question=q["question"],
-                target_claim=q["target_claim"],
+                question=q_question,
+                target_claim=q_claim,
                 user_message=user_message,
                 mode=guide_mode,
                 files=files,
@@ -365,41 +367,42 @@ def _queue_guide(guide_mode: str, user_message: str) -> None:
 
 
 def _queue_viva_turn(q: dict[str, Any], user_prompt: str) -> None:
-    repo_name = st.session_state.repo_name
+    repo_name = str(st.session_state.get("repo_name") or "repository")
     files = list(st.session_state.files)
     recent_history = list(st.session_state.viva_messages)
     force_clarify = _looks_like_clarification(user_prompt)
+    q_copy = dict(q)
 
     def _worker(set_stage: Callable[[str, str], None]) -> dict[str, Any]:
         if force_clarify:
             intent = "clarify"
         else:
-            set_stage("Classifying turn", "Checking intent")
+            set_stage("Classifying turn")
             intent_obj = classify_viva_turn(
-                question=q["question"],
-                target_claim=q["target_claim"],
+                question=q_copy["question"],
+                target_claim=q_copy["target_claim"],
                 user_message=user_prompt,
                 recent_viva_history=recent_history,
             )
             intent = intent_obj.intent
 
         if intent == "clarify":
-            set_stage("Clarifying question", "Generating plain-language hint")
+            set_stage("Clarifying question")
             guidance = guide_viva_question(
                 repo_name=repo_name,
-                question=q["question"],
-                target_claim=q["target_claim"],
+                question=q_copy["question"],
+                target_claim=q_copy["target_claim"],
                 user_message=user_prompt,
                 mode="clarify",
                 files=files,
             )
             return {"intent": "clarify", "guidance": guidance}
         if intent == "walkthrough":
-            set_stage("Walking through", "Checking repo evidence")
+            set_stage("Walking through")
             guidance = guide_viva_question(
                 repo_name=repo_name,
-                question=q["question"],
-                target_claim=q["target_claim"],
+                question=q_copy["question"],
+                target_claim=q_copy["target_claim"],
                 user_message=user_prompt,
                 mode="walkthrough",
                 files=files,
@@ -408,12 +411,12 @@ def _queue_viva_turn(q: dict[str, Any], user_prompt: str) -> None:
         if intent == "skip":
             return {"intent": "skip"}
 
-        set_stage("Grading answer", "Comparing against repo files")
+        set_stage("Grading answer")
         grade = grade_answer(
             repo_name=repo_name,
-            topic=q["topic"],
-            question=q["question"],
-            target_claim=q["target_claim"],
+            topic=q_copy["topic"],
+            question=q_copy["question"],
+            target_claim=q_copy["target_claim"],
             user_answer=user_prompt,
             evidence_snippets=files,
         )
@@ -429,19 +432,57 @@ def _queue_viva_turn(q: dict[str, Any], user_prompt: str) -> None:
             st.session_state.pending_question = None
             st.session_state.guidance_turns = 0
             st.session_state.show_post_grade_actions = True
-            st.session_state.viva_messages.append({"role": "assistant", "content": "Skipped without logging a score."})
+            st.session_state.viva_messages.append({"role": "assistant", "content": "Skipped without logging a score.", "kind": "skip"})
         else:
-            _apply_grade(q, user_prompt, outcome["grade"])
+            _apply_grade(q_copy, user_prompt, outcome["grade"])
 
     _start_job(
-        "Checking your turn...",
-        {
-            "mode": "viva",
-            "kind": "grade",
-            "payload": {"user_prompt": user_prompt},
-            "apply": _apply_turn,
-        },
+        "Checking turn...",
+        {"mode": "viva", "kind": "grade", "payload": {"user_prompt": user_prompt}, "apply": _apply_turn},
         _worker,
+    )
+
+
+def _queue_teacher_chat(user_prompt: str) -> None:
+    repo_name = str(st.session_state.get("repo_name") or "repository")
+    files = list(st.session_state.files)
+    history = list(st.session_state.teacher_messages)
+
+    _start_job(
+        "Thinking...",
+        {
+            "mode": "teacher",
+            "kind": "teacher_chat",
+            "payload": {"user_prompt": user_prompt},
+            "apply": lambda reply: st.session_state.teacher_messages.append({"role": "assistant", "content": reply}),
+        },
+        lambda set_stage: (
+            set_stage("Teacher chat"),
+            chat_teacher_mode(
+                repo_name=repo_name,
+                files=files,
+                history=history,
+                user_message=user_prompt,
+            ),
+        )[-1],
+    )
+
+
+def _queue_explain_target(target: str) -> None:
+    repo_name = str(st.session_state.get("repo_name") or "repository")
+    files = list(st.session_state.files)
+
+    _start_job(
+        "Explaining target...",
+        {"mode": "teacher", "kind": "explain_target", "payload": {"target": target}, "apply": _apply_explain_target},
+        lambda set_stage: (
+            set_stage("Explaining target"),
+            explain_code_target(
+                repo_name=repo_name,
+                target=target,
+                files=files,
+            ),
+        )[-1],
     )
 
 
@@ -457,117 +498,191 @@ def _retry_failed_action(failed: dict[str, Any]) -> None:
     elif kind == "grade" and st.session_state.pending_question:
         _queue_viva_turn(st.session_state.pending_question, payload["user_prompt"])
     elif kind == "teacher_chat":
-        user_prompt = payload["user_prompt"]
-        _start_job(
-            "Thinking through the codebase...",
-            {
-                "mode": "teacher",
-                "kind": "teacher_chat",
-                "payload": {"user_prompt": user_prompt},
-                "apply": lambda reply: st.session_state.teacher_messages.append({"role": "assistant", "content": reply}),
-            },
-            lambda set_stage: (
-                set_stage("Teacher chat", "Querying repo context"),
-                chat_teacher_mode(
-                    repo_name=st.session_state.repo_name,
-                    files=list(st.session_state.files),
-                    history=list(st.session_state.teacher_messages),
-                    user_message=user_prompt,
-                ),
-            )[-1],
-        )
+        _queue_teacher_chat(payload["user_prompt"])
     elif kind == "explain_target":
-        target = payload["target"]
-        _start_job(
-            f"Explaining {target}...",
-            {
-                "mode": "teacher",
-                "kind": "explain_target",
-                "payload": {"target": target},
-                "apply": _apply_explain_target,
-            },
-            lambda set_stage: (
-                set_stage("Explaining target", target),
-                explain_code_target(
-                    repo_name=st.session_state.repo_name,
-                    target=target,
-                    files=list(st.session_state.files),
-                ),
-            )[-1],
-        )
+        _queue_explain_target(payload["target"])
 
+
+if not st.session_state.get("_mode_synced_from_query"):
+    query_mode = st.query_params.get("mode", "")
+    if query_mode in ("Viva Mode", "Teacher Mode"):
+        st.session_state.mode = query_mode
+    st.session_state["_mode_synced_from_query"] = True
+
+active_job_for_header: _JobSlot | None = st.session_state.get("active_job")
+mascot_cls = "sensei-mascot is-busy" if st.session_state.busy else "sensei-mascot"
+status_line = (
+    f"{active_job_for_header.stage} ({int(time.monotonic() - active_job_for_header.started_at)}s)"
+    if st.session_state.busy and active_job_for_header is not None
+    else "Practice defending your work in Viva Mode, or understand any file in Teacher Mode."
+)
+viva_active = "is-active" if st.session_state.mode == "Viva Mode" else ""
+teacher_active = "is-active" if st.session_state.mode == "Teacher Mode" else ""
+disabled_cls = "is-disabled" if st.session_state.busy else ""
 
 st.markdown(
-    """
+    f"""
     <style>
-    .sensei-pinned-header {
-        position: sticky;
-        top: 2.6rem;
-        z-index: 99;
-        background: var(--background-color, #0e1117);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 14px;
-        padding: 12px 18px;
-        margin-bottom: 14px;
+    [data-testid="stHeader"] {{
+        background: #0e1117;
+        z-index: 1000;
+    }}
+    [data-testid="stMainBlockContainer"] {{
+        padding-top: 11.4rem;
+    }}
+    .sensei-top-cover {{
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 3.1rem;
+        background: #0e1117;
+        z-index: 998;
+        pointer-events: none;
+    }}
+    .sensei-pinned-header {{
+        position: fixed;
+        top: 3.05rem;
+        left: 21rem;
+        right: 1.5rem;
+        min-height: 132px;
+        z-index: 999;
+        background: #121620;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 16px;
+        padding: 14px 20px;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 16px;
-        backdrop-filter: blur(8px);
-    }
-    .sensei-brand {
+        gap: 20px;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+    }}
+    @media (max-width: 768px) {{
+        .sensei-pinned-header {{
+            left: 0.75rem;
+            right: 0.75rem;
+            min-height: 124px;
+            flex-direction: column;
+            align-items: flex-start;
+        }}
+        [data-testid="stMainBlockContainer"] {{
+            padding-top: 13.6rem;
+        }}
+    }}
+    .sensei-brand {{
         display: flex;
         align-items: center;
-        gap: 14px;
-    }
-    .sensei-mascot {
-        width: 52px;
-        height: 52px;
-        border-radius: 12px;
+        gap: 18px;
+        min-width: 0;
+    }}
+    .sensei-mascot {{
+        width: 104px;
+        height: 104px;
+        border-radius: 16px;
         display: flex;
         align-items: center;
         justify-content: center;
-        font-size: 32px;
+        font-size: 64px;
         background: rgba(255, 255, 255, 0.06);
-        border: 1px solid rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.14);
         flex-shrink: 0;
-    }
-    .sensei-mascot.is-busy {
+        line-height: 1;
+    }}
+    .sensei-mascot.is-busy {{
         animation: senseiFloat 1.4s ease-in-out infinite;
-        border-color: rgba(255, 75, 75, 0.55);
-    }
-    @keyframes senseiFloat {
-        0%, 100% { transform: translateY(0px) rotate(-2deg); }
-        50% { transform: translateY(-6px) rotate(3deg); }
-    }
-    .sensei-title {
-        font-size: 22px;
+        border-color: rgba(255, 75, 75, 0.65);
+    }}
+    @keyframes senseiFloat {{
+        0%, 100% {{ transform: translateY(0px) rotate(-2deg); }}
+        50% {{ transform: translateY(-7px) rotate(3deg); }}
+    }}
+    .sensei-title {{
+        font-size: 28px;
         font-weight: 700;
         line-height: 1.15;
         margin: 0;
-    }
-    .sensei-sub {
-        font-size: 13px;
-        opacity: 0.78;
-        margin-top: 2px;
-    }
+    }}
+    .sensei-sub {{
+        font-size: 14px;
+        opacity: 0.82;
+        margin-top: 6px;
+    }}
+    .sensei-mode-group {{
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        flex-shrink: 0;
+    }}
+    .sensei-mode-btn {{
+        display: inline-flex;
+        align-items: center;
+        padding: 8px 16px;
+        border-radius: 999px;
+        font-size: 14px;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.82);
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        transition: background 0.15s ease, color 0.15s ease;
+        user-select: none;
+    }}
+    .sensei-mode-btn:hover {{
+        color: #ffffff;
+        background: rgba(255, 255, 255, 0.08);
+    }}
+    .sensei-mode-btn.is-active {{
+        background: #ff4b4b;
+        color: #ffffff;
+    }}
+    .sensei-mode-btn.is-disabled {{
+        opacity: 0.45;
+        pointer-events: none;
+        cursor: not-allowed;
+    }}
     </style>
+    <div class="sensei-top-cover"></div>
+    <div class="sensei-pinned-header">
+        <div class="sensei-brand">
+            <div class="{mascot_cls}">🦊</div>
+            <div>
+                <div class="sensei-title">RepoSensei</div>
+                <div class="sensei-sub">{status_line}</div>
+            </div>
+        </div>
+        <div class="sensei-mode-group" role="tablist" aria-label="Mode">
+            <button type="button" class="sensei-mode-btn {viva_active} {disabled_cls}" data-mode="Viva Mode">Viva Mode</button>
+            <button type="button" class="sensei-mode-btn {teacher_active} {disabled_cls}" data-mode="Teacher Mode">Teacher Mode</button>
+        </div>
+    </div>
+    <script>
+    (function() {{
+        const doc = window.parent.document;
+        const buttons = doc.querySelectorAll('.sensei-mode-btn');
+        buttons.forEach(btn => {{
+            if (btn.dataset.bound === '1') return;
+            btn.dataset.bound = '1';
+            btn.addEventListener('click', function(e) {{
+                e.preventDefault();
+                if (btn.classList.contains('is-disabled')) return;
+                const target = btn.getAttribute('data-mode');
+                const url = new URL(window.parent.location.href);
+                url.searchParams.set('mode', target);
+                window.parent.history.replaceState({{}}, '', url.toString());
+                window.parent.location.search = '?mode=' + encodeURIComponent(target);
+            }});
+        }});
+    }})();
+    </script>
     """,
     unsafe_allow_html=True,
 )
 
 with st.sidebar:
-    st.header("Navigation")
-    st.radio(
-        "Mode",
-        ["Viva Mode", "Teacher Mode"],
-        index=0 if st.session_state.mode == "Viva Mode" else 1,
-        key="sidebar_mode",
-        on_change=_sync_mode_from_sidebar,
-        disabled=st.session_state.busy,
-    )
-
-    st.divider()
     st.header("Repository")
     source_mode = st.radio("Source", ["Local folder", "GitHub URL"], horizontal=True, disabled=st.session_state.busy)
 
@@ -584,25 +699,29 @@ with st.sidebar:
         if not os.getenv("GEMINI_API_KEY"):
             st.error("GEMINI_API_KEY is missing in your .env file.")
         else:
+            src_mode_val = source_mode
+            repo_path_val = repo_path or ""
+            gh_url_val = (gh_url or "").strip()
+            gh_token_val = gh_token or None
+
             def _load_worker(set_stage: Callable[[str, str], None]) -> dict[str, Any]:
-                if source_mode == "Local folder":
-                    set_stage("Reading local folder", repo_path or "")
-                    files = load_local_repo(repo_path or "")
-                    repo_name = Path(repo_path or "").resolve().name
+                if src_mode_val == "Local folder":
+                    set_stage("Reading folder")
+                    files = load_local_repo(repo_path_val)
+                    repo_name = Path(repo_path_val).resolve().name
                     repo_url = None
                 else:
-                    clean_url = (gh_url or "").strip()
-                    set_stage("Fetching GitHub repo", clean_url)
-                    repo_name, files = load_github_repo(clean_url, token=gh_token or None)
-                    repo_url = clean_url or None
+                    set_stage("Fetching repo")
+                    repo_name, files = load_github_repo(gh_url_val, token=gh_token_val)
+                    repo_url = gh_url_val or None
 
-                set_stage("Parsing files", f"{len(files)} readable file(s) kept")
+                set_stage("Parsing files", f"{len(files)} files")
                 if not files:
                     return {"files": [], "repo_name": repo_name, "repo_url": repo_url, "report": None}
 
-                set_stage("Extracting claims", "Calling Gemini")
+                set_stage("Extracting claims")
                 report = extract_claims(repo_name, files)
-                set_stage("Finalizing audit", f"{len(report.claims)} claims extracted")
+                set_stage("Saving audit", f"{len(report.claims)} claims")
                 return {"files": files, "repo_name": repo_name, "repo_url": repo_url, "report": report}
 
             def _apply_load(data: dict[str, Any]) -> None:
@@ -643,13 +762,14 @@ with st.sidebar:
                     f"Loaded **{repo_name}** ({len(files)} files, {len(st.session_state.claims)} claims).\n\n"
                     f"{report.summary}"
                 )
-                st.session_state.viva_messages = [{"role": "assistant", "content": intro}]
+                st.session_state.viva_messages = [{"role": "assistant", "content": intro, "kind": "intro"}]
                 st.session_state.teacher_messages = [{"role": "assistant", "content": intro}]
                 if recent:
                     st.session_state.viva_messages.append(
                         {
                             "role": "assistant",
                             "content": f"Restored **{len(recent)}** prior attempt(s) in SQLite topic scores.",
+                            "kind": "info",
                         }
                     )
                 st.session_state.asked_questions = []
@@ -660,7 +780,7 @@ with st.sidebar:
                 st.session_state.last_failed_action = None
 
             _start_job(
-                "Reading repository and extracting claims...",
+                "Loading repo...",
                 {"mode": "viva", "kind": "load_repo", "payload": {}, "apply": _apply_load},
                 _load_worker,
             )
@@ -671,10 +791,13 @@ with st.sidebar:
         st.divider()
         st.subheader("Activity")
         elapsed = int(time.monotonic() - active_job_sidebar.started_at)
-        detail_txt = f" — `{active_job_sidebar.detail}`" if active_job_sidebar.detail else ""
-        st.info(f"**{active_job_sidebar.stage}**{detail_txt} ({elapsed}s)")
-        if len(active_job_sidebar.steps) > 1:
-            st.caption("\n".join(f"• {s}" for s in active_job_sidebar.steps[-5:]))
+        short_stage = active_job_sidebar.stage
+        if active_job_sidebar.detail:
+            short_stage = f"{short_stage} · {active_job_sidebar.detail}"
+        st.info(f"**{short_stage}** ({elapsed}s)")
+        short_steps = [s.split(" — ")[0] for s in active_job_sidebar.steps[-3:]]
+        if len(short_steps) > 1:
+            st.caption(" → ".join(short_steps))
         if st.button("Pause / Stop", type="secondary", use_container_width=True, key="stop_busy_sidebar"):
             _stop_active_job()
             st.rerun()
@@ -697,40 +820,6 @@ with st.sidebar:
                 st.markdown(f"- **{claim['topic']}** (`{claim['evidence_path']}`): {claim['claim']}")
 
 active_job: _JobSlot | None = st.session_state.get("active_job")
-mascot_cls = "sensei-mascot is-busy" if st.session_state.busy else "sensei-mascot"
-status_line = (
-    f"{active_job.stage} ({int(time.monotonic() - active_job.started_at)}s)"
-    if st.session_state.busy and active_job is not None
-    else "Practice defending your work in Viva Mode, or understand any file in Teacher Mode."
-)
-
-hdr_cols = st.columns([4, 2])
-with hdr_cols[0]:
-    st.markdown(
-        f"""
-        <div class="sensei-pinned-header">
-            <div class="sensei-brand">
-                <div class="{mascot_cls}">🦊</div>
-                <div>
-                    <div class="sensei-title">RepoSensei</div>
-                    <div class="sensei-sub">{status_line}</div>
-                </div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-with hdr_cols[1]:
-    st.radio(
-        "Mode",
-        ["Viva Mode", "Teacher Mode"],
-        horizontal=True,
-        index=0 if st.session_state.mode == "Viva Mode" else 1,
-        key="header_mode",
-        on_change=_sync_mode_from_header,
-        disabled=st.session_state.busy,
-    )
-
 if active_job is not None and active_job.done_event.is_set():
     meta = st.session_state.pop("active_job_meta", None) or {}
     st.session_state.active_job = None
@@ -775,59 +864,57 @@ if (
             st.rerun()
 
 if mode == "Viva Mode":
-    if st.session_state.pending_question:
-        pq = st.session_state.pending_question
-        st.info(
-            f"**Active question ({pq['topic']} · {pq['difficulty']}):** {pq['question']}\n\n"
-            "You can answer directly, ask a walkthrough/sub-question, or click **Explain question**."
-        )
-        v_bar = st.columns([1, 1, 1, 1])
-        with v_bar[0]:
-            if st.button("Explain question", use_container_width=True, disabled=st.session_state.busy):
-                _queue_guide("clarify", "Explain this viva question in simpler words.")
-                st.rerun()
-        with v_bar[1]:
-            if st.button("Skip question", use_container_width=True, disabled=st.session_state.busy):
-                st.session_state.pending_question = None
-                st.session_state.guidance_turns = 0
-                st.session_state.show_post_grade_actions = True
-                st.session_state.viva_messages.append({"role": "assistant", "content": "Skipped without logging a score."})
-                st.rerun()
-        with v_bar[2]:
-            if st.session_state.guidance_turns >= 3 and st.button(
-                "Show answer & next", use_container_width=True, disabled=st.session_state.busy
-            ):
-                _queue_debrief(
-                    {
-                        "topic": pq["topic"],
-                        "question": pq["question"],
-                        "target_claim": pq["target_claim"],
-                        "user_answer": "(requested answer after walkthrough)",
-                        "missing_points": ["Full grounded defense"],
-                    }
-                )
-                st.rerun()
-
-    st.divider()
-    for msg in st.session_state.viva_messages:
+    last_assistant_idx = max(
+        (i for i, m in enumerate(st.session_state.viva_messages) if m["role"] == "assistant"),
+        default=-1,
+    )
+    for idx, msg in enumerate(st.session_state.viva_messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-
-    if not st.session_state.busy and not st.session_state.pending_question:
-        post_cols = st.columns([1, 1, 2])
-        col_idx = 0
-        if st.session_state.last_missed:
-            with post_cols[col_idx]:
-                if st.button("Get answer / Debrief", use_container_width=True):
-                    _queue_debrief(st.session_state.last_missed)
-                    st.rerun()
-            col_idx += 1
-
-        with post_cols[col_idx]:
-            label = "Ask first viva question" if not st.session_state.asked_questions else "Next question"
-            if st.button(label, type="primary", use_container_width=True):
-                _queue_next_viva_question()
-                st.rerun()
+            if idx == last_assistant_idx and msg["role"] == "assistant":
+                if st.session_state.pending_question and msg.get("kind") in {"question", "guide"}:
+                    pq = st.session_state.pending_question
+                    act_cols = st.columns([1, 1, 1, 2])
+                    with act_cols[0]:
+                        if st.button("Explain question", key=f"inline_explain_{idx}", disabled=st.session_state.busy):
+                            _queue_guide("clarify", "Explain this viva question in simpler words.")
+                            st.rerun()
+                    with act_cols[1]:
+                        if st.button("Skip question", key=f"inline_skip_{idx}", disabled=st.session_state.busy):
+                            st.session_state.pending_question = None
+                            st.session_state.guidance_turns = 0
+                            st.session_state.show_post_grade_actions = True
+                            st.session_state.viva_messages.append(
+                                {"role": "assistant", "content": "Skipped without logging a score.", "kind": "skip"}
+                            )
+                            st.rerun()
+                    if st.session_state.guidance_turns >= 3:
+                        with act_cols[2]:
+                            if st.button("Show answer & next", key=f"inline_ans_next_{idx}", disabled=st.session_state.busy):
+                                _queue_debrief(
+                                    {
+                                        "topic": pq["topic"],
+                                        "question": pq["question"],
+                                        "target_claim": pq["target_claim"],
+                                        "user_answer": "(requested answer after walkthrough)",
+                                        "missing_points": ["Full grounded defense"],
+                                    }
+                                )
+                                st.rerun()
+                elif not st.session_state.busy and not st.session_state.pending_question:
+                    post_cols = st.columns([1, 1, 2])
+                    c_i = 0
+                    if st.session_state.last_missed and msg.get("kind") == "grade":
+                        with post_cols[c_i]:
+                            if st.button("Get answer / Debrief", key=f"inline_debrief_{idx}"):
+                                _queue_debrief(st.session_state.last_missed)
+                                st.rerun()
+                        c_i += 1
+                    with post_cols[c_i]:
+                        q_label = "Ask first viva question" if not st.session_state.asked_questions else "Next question"
+                        if st.button(q_label, key=f"inline_next_{idx}", type="primary"):
+                            _queue_next_viva_question()
+                            st.rerun()
 
     placeholder = (
         "Locked while generating..."
@@ -835,7 +922,7 @@ if mode == "Viva Mode":
         else (
             "Answer the question, ask for a walkthrough, or ask to clarify..."
             if st.session_state.pending_question
-            else "Click Next question below (or type here)..."
+            else "Click Next question on the response above (or type here)..."
         )
     )
     user_prompt = st.chat_input(placeholder, disabled=st.session_state.busy)
@@ -846,7 +933,8 @@ if mode == "Viva Mode":
             st.session_state.viva_messages.append(
                 {
                     "role": "assistant",
-                    "content": "Click **Next question** below first so I have an active question to grade or walk through.",
+                    "content": "Click **Next question** on the response above first so I have an active question to grade or walk through.",
+                    "kind": "info",
                 }
             )
             st.rerun()
@@ -868,18 +956,7 @@ else:
 
     if explain_clicked:
         target = f"{selected_file}::{symbol_focus.strip()}" if symbol_focus.strip() else selected_file
-        _start_job(
-            f"Explaining {target}...",
-            {"mode": "teacher", "kind": "explain_target", "payload": {"target": target}, "apply": _apply_explain_target},
-            lambda set_stage: (
-                set_stage("Explaining target", target),
-                explain_code_target(
-                    repo_name=st.session_state.repo_name,
-                    target=target,
-                    files=list(st.session_state.files),
-                ),
-            )[-1],
-        )
+        _queue_explain_target(target)
         st.rerun()
 
     st.divider()
@@ -891,24 +968,7 @@ else:
     user_prompt = st.chat_input(placeholder, disabled=st.session_state.busy)
     if user_prompt and not st.session_state.busy:
         st.session_state.teacher_messages.append({"role": "user", "content": user_prompt})
-        _start_job(
-            "Thinking through the codebase...",
-            {
-                "mode": "teacher",
-                "kind": "teacher_chat",
-                "payload": {"user_prompt": user_prompt},
-                "apply": lambda reply: st.session_state.teacher_messages.append({"role": "assistant", "content": reply}),
-            },
-            lambda set_stage: (
-                set_stage("Teacher chat", "Querying repo context"),
-                chat_teacher_mode(
-                    repo_name=st.session_state.repo_name,
-                    files=list(st.session_state.files),
-                    history=list(st.session_state.teacher_messages),
-                    user_message=user_prompt,
-                ),
-            )[-1],
-        )
+        _queue_teacher_chat(user_prompt)
         st.rerun()
 
 if st.session_state.busy:
