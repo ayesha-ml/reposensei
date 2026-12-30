@@ -301,23 +301,100 @@ def chat_teacher_mode(
     raise RuntimeError(f"Teacher chat failed: {last_exc}") from last_exc
 
 
-def clarify_viva_question(
+class VivaTurnIntent(BaseModel):
+    intent: Literal["answer", "clarify", "walkthrough", "skip"] = Field(
+        ...,
+        description=(
+            "answer: student is attempting to answer the viva question; "
+            "clarify: student asks for simpler wording, definitions, or what the question means; "
+            "walkthrough: student wants to reason step-by-step or asks probing sub-questions before committing; "
+            "skip: student wants to move on or explicitly declines to answer."
+        ),
+    )
+    reason: str = Field(default="")
+
+
+def _generate_text_with_retry(prompt: str) -> str:
+    client = _client()
+    candidates = _model_candidates()
+    last_exc: Exception | None = None
+
+    for model_idx, model_name in enumerate(candidates):
+        retries_for_model = 2 if model_idx == 0 else 1
+        for attempt in range(retries_for_model + 1):
+            try:
+                resp = client.models.generate_content(model=model_name, contents=prompt)
+                text = (resp.text or "").strip()
+                if text:
+                    return text
+                raise RuntimeError(f"Empty response from model {model_name}.")
+            except genai_errors.APIError as exc:
+                last_exc = exc
+                if not _is_retryable_api_error(exc):
+                    raise
+                if attempt < retries_for_model:
+                    time.sleep((1.5 * (2**attempt)) + random.uniform(0.1, 0.5))
+                    continue
+                break
+            except (ChunkedEncodingError, IncompleteRead, ConnectionError) as exc:
+                last_exc = exc
+                if attempt < retries_for_model:
+                    time.sleep((1.5 * (2**attempt)) + random.uniform(0.1, 0.5))
+                    continue
+                break
+
+    raise RuntimeError(
+        f"All Gemini model candidates failed ({candidates}). Last error: {last_exc}"
+    ) from last_exc
+
+
+def classify_viva_turn(
+    question: str,
+    target_claim: str,
+    user_message: str,
+    recent_viva_history: list[dict[str, str]] | None = None,
+) -> VivaTurnIntent:
+    recent = (recent_viva_history or [])[-6:]
+    transcript = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in recent)
+    prompt = (
+        "Classify the student's latest message during a viva exam.\n"
+        f"Active question: {question}\n"
+        f"Target claim: {target_claim}\n"
+        f"Recent viva turns:\n{transcript}\n\n"
+        f"Latest message: {user_message}\n\n"
+        "Rules:\n"
+        "- Choose 'clarify' if they ask to simplify, translate, define terms, or explain the question.\n"
+        "- Choose 'walkthrough' if they ask sub-questions, test a hypothesis, or want to think out loud "
+        "before giving their final answer.\n"
+        "- Choose 'skip' if they explicitly ask to skip or pass.\n"
+        "- Choose 'answer' if they are giving an actual defense/answer (even a short or weak one)."
+    )
+    data = _generate_json(prompt, VivaTurnIntent)
+    return VivaTurnIntent.model_validate(data)
+
+
+def guide_viva_question(
     repo_name: str,
     question: str,
     target_claim: str,
-    user_request: str,
+    user_message: str,
+    mode: Literal["clarify", "walkthrough"],
     files: list[dict[str, str]],
 ) -> str:
-    client = _client()
     context = "\n\n---\n\n".join(f"FILE: {f['path']}\n{f['content']}" for f in files[:8])
+    instruction = (
+        "Restate the question in plain, everyday words and unpack any jargon, without giving the full graded answer."
+        if mode == "clarify"
+        else "Do a Socratic walkthrough: answer their sub-question using the repo code, then give 1-2 small checkpoints "
+        "so they can assemble the final answer themselves."
+    )
     prompt = (
-        "The student asked for help understanding a viva question rather than submitting a final answer.\n"
+        "You are RepoSensei helping a student mid-viva without grading them yet.\n"
         f"Repo: {repo_name}\n"
-        f"Question: {question}\n"
+        f"Active question: {question}\n"
         f"Target claim: {target_claim}\n"
-        f"Student request: {user_request}\n"
-        "Explain the question in simpler words and give a small hint WITHOUT giving away the full graded answer.\n\n"
+        f"Student message: {user_message}\n"
+        f"Task: {instruction}\n\n"
         f"{context}"
     )
-    resp = client.models.generate_content(model=_model_name(), contents=prompt)
-    return (resp.text or "").strip()
+    return _generate_text_with_retry(prompt)
