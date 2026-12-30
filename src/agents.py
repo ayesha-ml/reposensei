@@ -1,10 +1,25 @@
 from __future__ import annotations
+from typing import Literal
 import json
 import os
+import random
+import time
 from typing import Any
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field
+from requests.exceptions import ChunkedEncodingError
+from urllib3.exceptions import IncompleteRead
+
+TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+FATAL_STATUS_CODES = {400, 401, 403, 404}
+DEFAULT_FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+]
 
 
 class ClaimItem(BaseModel):
@@ -55,28 +70,85 @@ def _client() -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
+def _model_candidates() -> list[str]:
+    primary = os.getenv("REPOSENSEI_MODEL", "gemini-3.5-flash-lite").strip()
+    configured = os.getenv("REPOSENSEI_FALLBACK_MODELS", "")
+    extras = [m.strip() for m in configured.split(",") if m.strip()]
+
+    ordered: list[str] = []
+    for name in [primary, *extras, *DEFAULT_FALLBACK_MODELS]:
+        if name and name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
 def _model_name() -> str:
-    return os.getenv("REPOSENSEI_MODEL", "gemini-2.5-flash")
+    return _model_candidates()[0]
+
+
+def _is_retryable_api_error(exc: genai_errors.APIError) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        if code in FATAL_STATUS_CODES:
+            return False
+        if code in TRANSIENT_STATUS_CODES:
+            return True
+
+    msg = str(exc).upper()
+    if "UNAVAILABLE" in msg or "503" in msg or "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return True
+    if any(f"{c}" in msg for c in FATAL_STATUS_CODES):
+        return False
+    return False
 
 
 def _generate_json(prompt: str, schema: type[BaseModel]) -> dict[str, Any]:
     client = _client()
-    response = client.models.generate_content(
-        model=_model_name(),
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=schema,
-            temperature=0.2,
-        ),
-    )
-    if response.parsed is not None:
-        if isinstance(response.parsed, BaseModel):
-            return response.parsed.model_dump()
-        if isinstance(response.parsed, dict):
-            return response.parsed
-    raw = (response.text or "").strip()
-    return json.loads(raw)
+    candidates = _model_candidates()
+    last_exc: Exception | None = None
+
+    for model_idx, model_name in enumerate(candidates):
+        retries_for_model = 2 if model_idx == 0 else 1
+
+        for attempt in range(retries_for_model + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                    ),
+                )
+                if response.parsed is not None:
+                    if isinstance(response.parsed, BaseModel):
+                        return response.parsed.model_dump()
+                    if isinstance(response.parsed, dict):
+                        return response.parsed
+                raw = (response.text or "").strip()
+                return json.loads(raw)
+
+            except genai_errors.APIError as exc:
+                last_exc = exc
+                if not _is_retryable_api_error(exc):
+                    raise
+                if attempt < retries_for_model:
+                    sleep_s = (1.5 * (2**attempt)) + random.uniform(0.1, 0.5)
+                    time.sleep(sleep_s)
+                    continue
+                break
+
+            except (ChunkedEncodingError, IncompleteRead, ConnectionError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                if attempt < retries_for_model:
+                    sleep_s = (1.5 * (2**attempt)) + random.uniform(0.1, 0.5)
+                    time.sleep(sleep_s)
+                    continue
+                break
+
+    raise RuntimeError(
+        f"All Gemini model candidates failed ({candidates}). Last error: {last_exc}"
+    ) from last_exc
 
 
 def extract_claims(repo_name: str, files: list[dict[str, str]]) -> ClaimsReport:
@@ -183,3 +255,69 @@ def explain_missed_answer(
     )
     data = _generate_json(prompt, MissedAnswerDebrief)
     return MissedAnswerDebrief.model_validate(data)
+
+def chat_teacher_mode(
+    repo_name: str,
+    files: list[dict[str, str]],
+    history: list[dict[str, str]],
+    user_message: str,
+) -> str:
+    client = _client()
+    context = "\n\n---\n\n".join(f"FILE: {f['path']}\n{f['content']}" for f in files[:12])
+    recent = history[-8:]
+    transcript = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in recent)
+
+    prompt = (
+        "You are RepoSensei in Teacher Mode: a direct, grounded codebase tutor.\n"
+        f"Repository: {repo_name}\n"
+        "Rules:\n"
+        "- Answer the user's exact question first (do not force a fixed template).\n"
+        "- Include relevant fenced code blocks when asked or when explaining SQL/functions.\n"
+        "- If the question is unrelated to the repo (e.g. general trivia), answer briefly and note it is outside the codebase.\n"
+        "- Never invent files, columns, or behavior not in the provided code.\n\n"
+        f"Recent chat:\n{transcript}\n\n"
+        f"User question: {user_message}\n\n"
+        f"Repo files:\n{context}"
+    )
+
+    last_exc: Exception | None = None
+    for model_idx, model_name in enumerate(_model_candidates()):
+        retries = 2 if model_idx == 0 else 1
+        for attempt in range(retries + 1):
+            try:
+                resp = client.models.generate_content(model=model_name, contents=prompt)
+                if resp.text and resp.text.strip():
+                    return resp.text.strip()
+            except genai_errors.APIError as exc:
+                last_exc = exc
+                if not _is_retryable_api_error(exc):
+                    raise
+                if attempt < retries:
+                    time.sleep((1.5 * (2**attempt)) + random.uniform(0.1, 0.5))
+            except (ChunkedEncodingError, IncompleteRead, ConnectionError) as exc:
+                last_exc = exc
+                if attempt < retries:
+                    time.sleep((1.5 * (2**attempt)) + random.uniform(0.1, 0.5))
+    raise RuntimeError(f"Teacher chat failed: {last_exc}") from last_exc
+
+
+def clarify_viva_question(
+    repo_name: str,
+    question: str,
+    target_claim: str,
+    user_request: str,
+    files: list[dict[str, str]],
+) -> str:
+    client = _client()
+    context = "\n\n---\n\n".join(f"FILE: {f['path']}\n{f['content']}" for f in files[:8])
+    prompt = (
+        "The student asked for help understanding a viva question rather than submitting a final answer.\n"
+        f"Repo: {repo_name}\n"
+        f"Question: {question}\n"
+        f"Target claim: {target_claim}\n"
+        f"Student request: {user_request}\n"
+        "Explain the question in simpler words and give a small hint WITHOUT giving away the full graded answer.\n\n"
+        f"{context}"
+    )
+    resp = client.models.generate_content(model=_model_name(), contents=prompt)
+    return (resp.text or "").strip()
