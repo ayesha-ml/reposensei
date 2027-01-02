@@ -164,6 +164,19 @@ def extract_claims(repo_name: str, files: list[dict[str, str]]) -> ClaimsReport:
     data = _generate_json(prompt, ClaimsReport)
     return ClaimsReport.model_validate(data)
 
+VIVA_QUESTION_RULES = """
+You are a fair technical viva examiner evaluating genuine understanding, NOT memorization.
+Rules:
+- Ground every question in the target claim, evidence_path, and related claims.
+- Do NOT ask for memorized counts, exact row numbers, hardcoded thresholds, or verbatim syntax.
+- Rotate across these archetypes (bias toward #1 early in the session, #2-#5 as the session progresses):
+  1. Code walkthrough ("in <file/function>, can you explain what this does—inputs, outputs, and role?")
+  2. End-to-end flow ("walk me through how X connects to Y and why")
+  3. Trade-off defense ("why this approach instead of alternative Z")
+  4. Failure/assumption check ("what breaks first under real data/scale")
+  5. Verification ("how do you know this stage actually works")
+- Give brief, spoiler-free repo context (file/module and what that stage is responsible for) inside the question.
+"""
 
 def generate_viva_question(
     repo_name: str,
@@ -172,14 +185,16 @@ def generate_viva_question(
     asked_questions: list[str] | None = None,
 ) -> VivaQuestion:
     asked = asked_questions or []
+    turn_num = len(asked) + 1
     prompt = (
-        "You are an adversarial viva examiner for RepoSensei.\n"
+        f"{VIVA_QUESTION_RULES}\n"
         f"Repository: {repo_name}\n"
+        f"Question number in this session: {turn_num}\n"
         f"Claims: {json.dumps(claims[:25], ensure_ascii=False)}\n"
         f"Topic scores (0-10, lower means weaker): {json.dumps(topic_scores, ensure_ascii=False)}\n"
         f"Already asked questions (do not repeat): {json.dumps(asked[-15:], ensure_ascii=False)}\n"
-        "Pick one weak or untested topic and ask a sharp, specific viva question that tests real understanding, "
-        "edge cases, trade-offs, or failure modes."
+        "Pick one weak or untested topic and generate one grounded viva question following the rules above. "
+        "Include the relevant file/module (and function/section if known) right in the question so the user has clear context without giving away the answer."
     )
     data = _generate_json(prompt, VivaQuestion)
     return VivaQuestion.model_validate(data)
