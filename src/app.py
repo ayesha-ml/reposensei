@@ -252,7 +252,6 @@ def _apply_grade(q: dict[str, Any], user_prompt: str, grade: Any) -> None:
         f"**Verdict:** {grade.verdict}\n\n"
         + (f"**Strengths:**\n{strengths_md}\n\n" if strengths_md else "")
         + (f"**Missing points:**\n{missing_md}\n\n" if missing_md else "")
-        + f"**Follow-up:** {grade.follow_up_question}"
     )
     st.session_state.viva_messages.append({"role": "assistant", "content": reply, "kind": "grade"})
     st.session_state.last_missed = {

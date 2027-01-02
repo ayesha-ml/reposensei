@@ -38,13 +38,12 @@ class VivaQuestion(BaseModel):
     question: str
     target_claim: str
     difficulty: str = Field(default="medium")
-
-
+    
 class GradeReport(BaseModel):
     score: float = Field(..., ge=0.0, le=10.0)
     verdict: str
     missing_points: list[str] = Field(default_factory=list)
-    follow_up_question: str
+    follow_up_question: str = ""
     strengths: list[str] = Field(default_factory=list)
 
 
@@ -226,7 +225,7 @@ def grade_answer(
         f"Student answer: {user_answer}\n"
         f"Code evidence: {json.dumps(snippets[:8], ensure_ascii=False)}\n"
         "Score from 0.0 to 10.0. Return a concise verdict, strengths, missing_points "
-        "(only gaps relevant to the question asked), and one focused follow_up_question."
+        "(only gaps relevant to the question asked)."
     )
     data = _generate_json(prompt, GradeReport)
     return GradeReport.model_validate(data)
