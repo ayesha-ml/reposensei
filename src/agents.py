@@ -199,6 +199,14 @@ def generate_viva_question(
     data = _generate_json(prompt, VivaQuestion)
     return VivaQuestion.model_validate(data)
 
+GRADE_ANSWER_RULES = """
+You are a fair, evidence-grounded technical viva grader evaluating understanding, NOT memorization.
+Scoring rules:
+- Grade primarily against what the question actually asked and whether the student's mental model aligns with the repo evidence.
+- Treat exact counts, row numbers, filenames, or extra edge cases as BONUS grounding—do NOT list them in missing_points or lower the score if the question didn't ask for them.
+- Penalize genuine contradictions with the codebase, fabricated claims presented as facts, or completely vague hand-waving that fails to answer the prompt.
+- Keep strengths, missing_points, and follow_up_question concise and proportional to the question's difficulty.
+"""
 
 def grade_answer(
     repo_name: str,
@@ -210,19 +218,18 @@ def grade_answer(
 ) -> GradeReport:
     snippets = evidence_snippets or []
     prompt = (
-        "You are an adversarial but fair viva grader.\n"
+        f"{GRADE_ANSWER_RULES}\n"
         f"Repository: {repo_name}\n"
         f"Topic: {topic}\n"
         f"Question: {question}\n"
         f"Target claim: {target_claim}\n"
         f"Student answer: {user_answer}\n"
         f"Code evidence: {json.dumps(snippets[:8], ensure_ascii=False)}\n"
-        "Score from 0.0 to 10.0. Penalize hand-waving, unverified claims, and missed edge cases. "
-        "Give a concise verdict, concrete missing_points, strengths, and one sharp follow_up_question."
+        "Score from 0.0 to 10.0. Return a concise verdict, strengths, missing_points "
+        "(only gaps relevant to the question asked), and one focused follow_up_question."
     )
     data = _generate_json(prompt, GradeReport)
     return GradeReport.model_validate(data)
-
 
 def explain_code_target(
     repo_name: str,
