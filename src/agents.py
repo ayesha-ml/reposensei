@@ -38,7 +38,7 @@ class VivaQuestion(BaseModel):
     question: str
     target_claim: str
     difficulty: str = Field(default="medium")
-    
+
 class GradeReport(BaseModel):
     score: float = Field(..., ge=0.0, le=10.0)
     verdict: str
@@ -182,21 +182,35 @@ def generate_viva_question(
     claims: list[dict[str, Any]],
     topic_scores: dict[str, float],
     asked_questions: list[str] | None = None,
+    focus_file: str | None = None,
 ) -> VivaQuestion:
     asked = asked_questions or []
     turn_num = len(asked) + 1
+
+    scoped_claims = claims
+    if focus_file:
+        matched = [
+            c for c in claims
+            if focus_file.lower() in str(c.get("evidence_path", "")).lower()
+            or focus_file.lower() in str(c.get("file_path", "")).lower()
+        ]
+        if matched:
+            scoped_claims = matched
+
+    scope_line = f"Focus strictly on file: {focus_file}\n" if focus_file else "Scope: Entire repository\n"
     prompt = (
         f"{VIVA_QUESTION_RULES}\n"
         f"Repository: {repo_name}\n"
+        f"{scope_line}"
         f"Question number in this session: {turn_num}\n"
-        f"Claims: {json.dumps(claims[:25], ensure_ascii=False)}\n"
+        f"Claims: {json.dumps(scoped_claims[:25], ensure_ascii=False)}\n"
         f"Topic scores (0-10, lower means weaker): {json.dumps(topic_scores, ensure_ascii=False)}\n"
         f"Already asked questions (do not repeat): {json.dumps(asked[-15:], ensure_ascii=False)}\n"
-        "Pick one weak or untested topic and generate one grounded viva question following the rules above. "
-        "Include the relevant file/module (and function/section if known) right in the question so the user has clear context without giving away the answer."
+        "Pick one weak or untested topic within the active scope and generate one grounded viva question."
     )
     data = _generate_json(prompt, VivaQuestion)
     return VivaQuestion.model_validate(data)
+
 
 GRADE_ANSWER_RULES = """
 You are a fair, evidence-grounded technical viva grader evaluating understanding, NOT memorization.

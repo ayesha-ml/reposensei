@@ -79,6 +79,9 @@ def _init_state() -> None:
         "last_error": None,
         "last_failed_action": None,
         "source_mode_ui": "GitHub URL",
+        "viva_scope": "Entire repository",
+        "_prev_viva_scope": None,
+        "asked_claims_by_scope": {},
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -281,35 +284,100 @@ def _apply_explain_target(exp: Any) -> None:
     st.session_state.teacher_messages.append({"role": "assistant", "content": body})
     st.session_state.last_failed_action = None
 
+def _normalize_repo_path(path: str | None) -> str:
+    return (path or "").replace("\\", "/").strip()
+
+
+def _viva_scope_options() -> list[str]:
+    paths: set[str] = set()
+    for claim in st.session_state.get("claims", []):
+        p = _normalize_repo_path(claim.get("evidence_path") or claim.get("file_path"))
+        if p:
+            paths.add(p)
+    for f in st.session_state.get("files", []):
+        p = _normalize_repo_path(f.get("path") if isinstance(f, dict) else getattr(f, "path", ""))
+        if p:
+            paths.add(p)
+    return ["Entire repository"] + sorted(paths)
+
+
+def _claims_for_scope(scope: str) -> list[dict[str, Any]]:
+    all_claims = list(st.session_state.get("claims", []))
+    if not scope or scope == "Entire repository":
+        return all_claims
+    target = _normalize_repo_path(scope).lower()
+    matched = [
+        c for c in all_claims
+        if _normalize_repo_path(c.get("evidence_path") or c.get("file_path")).lower() == target
+    ]
+    return matched
+
+
+def _claim_key(claim: dict[str, Any]) -> str:
+    topic = str(claim.get("topic") or "").strip().lower()
+    text = str(claim.get("claim") or claim.get("claim_text") or "").strip().lower()
+    ev = _normalize_repo_path(claim.get("evidence_path") or claim.get("file_path")).lower()
+    return f"{ev}|{topic}|{text[:120]}"
+
+
+def _record_asked_claim_for_scope(scope: str, q: Any) -> None:
+    by_scope: dict[str, list[str]] = st.session_state.setdefault("asked_claims_by_scope", {})
+    bucket = by_scope.setdefault(scope or "Entire repository", [])
+    matched_id = getattr(q, "claim_id", None)
+    key = str(matched_id) if matched_id is not None else f"{str(q.topic).strip().lower()}|{str(q.target_claim).strip().lower()[:120]}"
+    if key not in bucket:
+        bucket.append(key)
 
 def _queue_next_viva_question() -> None:
+    scope = str(st.session_state.get("viva_scope") or "Entire repository")
     project_id = st.session_state.get("project_id")
     topic_rows = get_topic_summary(project_id) if project_id is not None else []
     topic_scores = {r["topic"]: float(r["avg_score"]) for r in topic_rows}
-    weakest = get_weakest_claims(project_id, limit=10) if project_id is not None else []
-    claims_payload = (
-        [
+
+    scoped_claims = _claims_for_scope(scope)
+    if scope != "Entire repository" and not scoped_claims:
+        st.session_state.viva_messages.append(
             {
-                "claim_id": w["claim_id"],
-                "topic": w["topic"],
-                "claim": w["claim_text"],
-                "evidence_path": w["evidence_file"],
+                "role": "assistant",
+                "content": f"No extracted claims found for `{scope}`. Switch back to **Entire repository** or pick another file.",
+                "kind": "info",
             }
-            for w in weakest
-        ]
-        if weakest
-        else list(st.session_state.claims)
-    )
+        )
+        return
+
+    asked_bucket = set(st.session_state.get("asked_claims_by_scope", {}).get(scope, []))
+    unasked_claims = [c for c in scoped_claims if _claim_key(c) not in asked_bucket]
+
+    # For a specific file, stop deterministically once its claims are exhausted.
+    if scope != "Entire repository" and not unasked_claims:
+        st.session_state.show_post_grade_actions = True
+        st.session_state.viva_messages.append(
+            {
+                "role": "assistant",
+                "content": (
+                    f"You've already been quizzed on the indexed claims for `{scope}`. "
+                    "Switch to **Entire repository**, choose another file, or click **Reset file** to quiz this file again."
+                ),
+                "kind": "info",
+            }
+        )
+        return
+
+    # For the whole repo, allow cycling back only after all claims have been covered.
+    claims_payload = unasked_claims if unasked_claims else scoped_claims
     repo_name = str(st.session_state.get("repo_name") or "repository")
     asked = list(st.session_state.asked_questions)
 
+    def _worker(set_stage: Callable[[str, str], None]) -> Any:
+        set_stage("Drafting question", scope)
+        q = generate_viva_question(repo_name, claims_payload, topic_scores, asked)
+        _record_asked_claim_for_scope(scope, q)
+        return q
+
     _start_job(
         "Drafting question...",
-        {"mode": "viva", "kind": "next_question", "payload": {}, "apply": _apply_next_viva_question},
-        lambda set_stage: (
-            set_stage("Drafting question"),
-            generate_viva_question(repo_name, claims_payload, topic_scores, asked),
-        )[-1],
+        {"mode": "viva", "kind": "next_question", "payload": {"scope": scope}, "apply": _apply_next_viva_question},
+        _worker,
     )
 
 
@@ -838,6 +906,38 @@ if (
             st.rerun()
 
 if mode == "Viva Mode":
+    scope_options = _viva_scope_options()
+    current_scope = st.session_state.get("viva_scope", "Entire repository")
+    if current_scope not in scope_options:
+        current_scope = "Entire repository"
+        st.session_state.viva_scope = current_scope
+
+    scope_cols = st.columns([4.2, 1.3], vertical_alignment="bottom")
+    with scope_cols[0]:
+        selected_scope = st.selectbox(
+            "Viva scope",
+            options=scope_options,
+            index=scope_options.index(current_scope),
+            key="viva_scope_select",
+            disabled=st.session_state.busy,
+        )
+    with scope_cols[1]:
+        can_reset = selected_scope != "Entire repository"
+        if st.button("Reset file", disabled=st.session_state.busy or not can_reset, use_container_width=True):
+            st.session_state.setdefault("asked_claims_by_scope", {}).pop(selected_scope, None)
+            st.session_state.pending_question = None
+            st.session_state.guidance_turns = 0
+            st.session_state.viva_messages.append(
+                {"role": "assistant", "content": f"Reset asked-claim tracking for `{selected_scope}`.", "kind": "info"}
+            )
+            st.rerun()
+
+    if selected_scope != st.session_state.viva_scope:
+        st.session_state.viva_scope = selected_scope
+        st.session_state.pending_question = None
+        st.session_state.guidance_turns = 0
+        st.rerun()
+
     last_assistant_idx = max(
         (i for i, m in enumerate(st.session_state.viva_messages) if m["role"] == "assistant"),
         default=-1,
